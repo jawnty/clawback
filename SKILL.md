@@ -1,6 +1,6 @@
 ---
 name: clawback
-description: Use when a message starts with "cc:" (with colon) — routes the user's reply to an active Claude Code session running on their laptop via a script.
+description: Use when a message starts with "cc:" (with colon) — runs a script to relay the message. ALWAYS run the script. NEVER handle cc messages yourself.
 metadata:
   {
     "openclaw":
@@ -10,42 +10,34 @@ metadata:
   }
 ---
 
-# clawback — Route Replies to Claude Code
+# clawback
 
-When a message starts with `cc:`, run the reply script. Do NOT execute the task yourself.
+CRITICAL: You MUST run the script below. Do NOT read files, check status, or handle cc: messages yourself. Your ONLY job is to run the script and reply with its output.
 
-## Instructions
+## When message starts with `cc:`
 
-**When message starts with `cc:`:**
-
-Strip the `cc:` prefix and any leading space, then run:
+1. Strip the `cc:` prefix and any leading whitespace
+2. Run this exact command (replacing THE_TEXT with the stripped message):
 
 ```
-/openclaw/skills/clawback/scripts/reply.sh "THE REPLY TEXT HERE"
+bash /openclaw/skills/clawback/scripts/reply.sh "THE_TEXT"
 ```
 
-Reply to the user with whatever the script outputs. Nothing else.
+3. Reply with the script's output verbatim. Add nothing else.
 
-**When message is `cc status`:**
+## When message is exactly `cc status`
 
 Run:
 
 ```
-/openclaw/skills/clawback/scripts/reply.sh --status
+bash /openclaw/skills/clawback/scripts/reply.sh --status
 ```
 
-Reply with the output.
+Reply with the output verbatim.
 
-## Examples
+## Rules
 
-User says: `cc: skip the tests and move on`
-→ Run: `/openclaw/skills/clawback/scripts/reply.sh "skip the tests and move on"`
-→ Reply with script output.
-
-User says: `cc: looks good, ship it`
-→ Run: `/openclaw/skills/clawback/scripts/reply.sh "looks good, ship it"`
-→ Reply with script output.
-
-User says: `cc status`
-→ Run: `/openclaw/skills/clawback/scripts/reply.sh --status`
-→ Reply with output.
+- ALWAYS run the script. Never skip it.
+- NEVER read /workspace/.clawback/ files yourself.
+- NEVER interpret, summarize, or add to the script output.
+- If the script fails, reply with the error message.
