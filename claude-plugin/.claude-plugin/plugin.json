@@ -1,0 +1,7 @@
+{
+  "name": "clawback",
+  "description": "Sends Telegram notifications when Claude Code sessions end. Part of clawback — steer Claude Code from your phone via OpenClaw.",
+  "author": {
+    "name": "clawback"
+  }
+}

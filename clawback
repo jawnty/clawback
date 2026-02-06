@@ -1,0 +1,573 @@
+#!/bin/bash
+#
+# clawback — Steer Claude Code sessions from your phone via Telegram + OpenClaw
+#
+# Usage:
+#   clawback init <chat_id>            One-time setup
+#   clawback start "prompt"            Start a headless Claude Code session
+#   clawback status                    Show current session state
+#   clawback stop                      Kill running session
+#   clawback install                   Install OpenClaw skill
+#   clawback uninstall                 Remove OpenClaw skill
+#   clawback plugin-install            Install Claude Code Stop hook plugin
+#   clawback plugin-uninstall          Remove Claude Code plugin
+#
+
+set -euo pipefail
+
+OPENCLAW_CONFIG="$HOME/.openclaw/openclaw.json"
+OPENCLAW_SKILLS="$HOME/.openclaw/skills"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Auto-detect sandbox path (override with OPENCLAW_SANDBOX env var)
+detect_sandbox() {
+  if [ -n "${OPENCLAW_SANDBOX:-}" ]; then
+    echo "$OPENCLAW_SANDBOX"
+    return
+  fi
+  local sandboxes_dir="$HOME/.openclaw/sandboxes"
+  if [ ! -d "$sandboxes_dir" ]; then
+    echo ""
+    return
+  fi
+  # Use first sandbox found
+  local first
+  first=$(ls -1d "$sandboxes_dir"/*/ 2>/dev/null | head -1)
+  if [ -n "$first" ]; then
+    echo "${first%/}"
+  fi
+}
+
+SANDBOX_DIR=$(detect_sandbox)
+CLAWBACK_DIR="${SANDBOX_DIR:+$SANDBOX_DIR/.clawback}"
+CONFIG_FILE="${CLAWBACK_DIR:+$CLAWBACK_DIR/config.json}"
+STATE_FILE="${CLAWBACK_DIR:+$CLAWBACK_DIR/state.json}"
+REPLY_FILE="${CLAWBACK_DIR:+$CLAWBACK_DIR/reply.md}"
+OUTPUT_FILE="${CLAWBACK_DIR:+$CLAWBACK_DIR/output.json}"
+
+# --- Helpers ---
+
+log() {
+  echo "[$(date '+%H:%M:%S')] $1" >&2
+}
+
+check_deps() {
+  local missing=()
+  command -v claude &>/dev/null || missing+=("claude")
+  command -v jq &>/dev/null || missing+=("jq")
+  command -v curl &>/dev/null || missing+=("curl")
+  if [ ${#missing[@]} -gt 0 ]; then
+    echo "Missing dependencies: ${missing[*]}"
+    exit 1
+  fi
+}
+
+require_sandbox() {
+  if [ -z "$SANDBOX_DIR" ]; then
+    echo "No OpenClaw sandbox found."
+    echo "Set OPENCLAW_SANDBOX env var or ensure ~/.openclaw/sandboxes/ has a sandbox."
+    exit 1
+  fi
+  # Re-derive paths now that we know sandbox exists
+  CLAWBACK_DIR="$SANDBOX_DIR/.clawback"
+  CONFIG_FILE="$CLAWBACK_DIR/config.json"
+  STATE_FILE="$CLAWBACK_DIR/state.json"
+  REPLY_FILE="$CLAWBACK_DIR/reply.md"
+  OUTPUT_FILE="$CLAWBACK_DIR/output.json"
+}
+
+read_bot_token() {
+  if [ ! -f "$OPENCLAW_CONFIG" ]; then
+    echo "OpenClaw config not found at $OPENCLAW_CONFIG"
+    exit 1
+  fi
+  jq -r '.channels.telegram.botToken // empty' "$OPENCLAW_CONFIG" 2>/dev/null
+}
+
+read_config() {
+  if [ ! -f "$CONFIG_FILE" ]; then
+    echo "Not initialized. Run: clawback init <chat_id>"
+    exit 1
+  fi
+  CHAT_ID=$(jq -r '.chat_id' "$CONFIG_FILE")
+  POLL_INTERVAL=$(jq -r '.poll_interval_seconds // 5' "$CONFIG_FILE")
+}
+
+write_state() {
+  local tmp="$STATE_FILE.tmp"
+  cat > "$tmp"
+  mv "$tmp" "$STATE_FILE"
+}
+
+read_state_field() {
+  if [ ! -f "$STATE_FILE" ]; then
+    echo ""
+    return
+  fi
+  jq -r ".$1 // empty" "$STATE_FILE" 2>/dev/null
+}
+
+send_telegram() {
+  local message="$1"
+  local token
+  token=$(read_bot_token)
+  if [ -z "$token" ] || [ -z "$CHAT_ID" ]; then
+    log "Cannot send notification — missing bot token or chat ID"
+    return
+  fi
+  curl -s -X POST "https://api.telegram.org/bot${token}/sendMessage" \
+    -d chat_id="$CHAT_ID" \
+    --data-urlencode "text=$message" > /dev/null 2>&1 || log "Failed to send Telegram notification"
+}
+
+cleanup() {
+  local pid
+  pid=$(read_state_field "pid")
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    log "Killing Claude Code process $pid"
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  jq -n '{status: "idle"}' | write_state
+  log "Cleaned up"
+}
+
+clear_skills_snapshot() {
+  local sessions_dir="$HOME/.openclaw/agents/main/sessions"
+  local sessions_file="$sessions_dir/sessions.json"
+  if [ -f "$sessions_file" ]; then
+    local tmp="$sessions_file.tmp"
+    jq 'del(.skillsSnapshot)' "$sessions_file" > "$tmp" 2>/dev/null && mv "$tmp" "$sessions_file"
+    log "Cleared skillsSnapshot from sessions.json"
+  fi
+}
+
+# --- Commands ---
+
+cmd_init() {
+  local chat_id="${1:-}"
+  if [ -z "$chat_id" ]; then
+    echo "Usage: clawback init <telegram_chat_id>"
+    echo ""
+    echo "Find your chat ID by messaging @userinfobot on Telegram."
+    exit 1
+  fi
+
+  check_deps
+  require_sandbox
+
+  local token
+  token=$(read_bot_token)
+  if [ -z "$token" ]; then
+    echo "Bot token not found in $OPENCLAW_CONFIG"
+    echo "Expected at: .channels.telegram.botToken"
+    exit 1
+  fi
+  log "Bot token found"
+
+  mkdir -p "$CLAWBACK_DIR"
+
+  jq -n \
+    --arg chat_id "$chat_id" \
+    --argjson poll_interval 5 \
+    '{chat_id: $chat_id, poll_interval_seconds: $poll_interval}' \
+    > "$CONFIG_FILE"
+
+  jq -n '{status: "idle"}' | write_state
+
+  log "Initialized: $CLAWBACK_DIR"
+  log "Chat ID: $chat_id"
+  log "Ready. Run: clawback start \"your prompt\""
+}
+
+cmd_start() {
+  local prompt="${1:-}"
+  if [ -z "$prompt" ]; then
+    echo "Usage: clawback start \"prompt\""
+    exit 1
+  fi
+
+  check_deps
+  require_sandbox
+  read_config
+
+  # Check for existing running session
+  local existing_status existing_pid
+  existing_status=$(read_state_field "status")
+  existing_pid=$(read_state_field "pid")
+  if [ "$existing_status" = "running" ] && [ -n "$existing_pid" ] && kill -0 "$existing_pid" 2>/dev/null; then
+    echo "Session already running (PID $existing_pid). Use: clawback stop"
+    exit 1
+  fi
+
+  # Clean up stale reply file
+  rm -f "$REPLY_FILE"
+
+  local project_dir project_name
+  project_dir=$(pwd)
+  project_name=$(basename "$project_dir")
+
+  trap cleanup SIGINT SIGTERM
+
+  log "Starting session in $project_name"
+  log "Prompt: $prompt"
+
+  # --- Session loop ---
+  local session_id=""
+  local resume_count=0
+  local current_prompt="$prompt"
+  local is_resume=false
+
+  while true; do
+    local started_at
+    started_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+    # Write running state
+    jq -n \
+      --arg session_id "$session_id" \
+      --arg project_dir "$project_dir" \
+      --arg project_name "$project_name" \
+      --arg started_at "$started_at" \
+      --argjson resume_count "$resume_count" \
+      '{
+        session_id: $session_id,
+        project_dir: $project_dir,
+        project_name: $project_name,
+        status: "running",
+        pid: null,
+        started_at: $started_at,
+        resume_count: $resume_count
+      }' | write_state
+
+    # Build claude command
+    local claude_args=()
+    claude_args+=(-p)
+    if [ "$is_resume" = true ] && [ -n "$session_id" ]; then
+      claude_args+=(--resume "$session_id")
+      log "Resuming session $session_id (#$resume_count)"
+    fi
+    claude_args+=(--output-format json)
+    claude_args+=(--dangerously-skip-permissions)
+    claude_args+=("$current_prompt")
+
+    # Run Claude Code in background so we can capture PID
+    claude "${claude_args[@]}" > "$OUTPUT_FILE" 2>&1 &
+    local claude_pid=$!
+
+    # Update state with PID
+    local tmp="$STATE_FILE.tmp"
+    jq --argjson pid "$claude_pid" '.pid = $pid' "$STATE_FILE" > "$tmp" && mv "$tmp" "$STATE_FILE"
+
+    log "Claude Code running (PID $claude_pid)"
+
+    # Wait for completion
+    local exit_code=0
+    wait "$claude_pid" || exit_code=$?
+
+    log "Claude Code exited ($exit_code)"
+
+    # Parse output
+    local new_session_id result_text
+    new_session_id=$(jq -r '.session_id // empty' "$OUTPUT_FILE" 2>/dev/null || true)
+    result_text=$(jq -r '.result // empty' "$OUTPUT_FILE" 2>/dev/null || true)
+
+    if [ -n "$new_session_id" ]; then
+      session_id="$new_session_id"
+    fi
+
+    # Truncate result for notification
+    local result_truncated
+    if [ ${#result_text} -gt 500 ]; then
+      result_truncated="${result_text:0:500}..."
+    else
+      result_truncated="$result_text"
+    fi
+
+    # Get file changes if in a git repo
+    local files_changed=""
+    if git rev-parse --is-inside-work-tree &>/dev/null 2>&1; then
+      files_changed=$(git diff --stat HEAD 2>/dev/null || true)
+    fi
+
+    # Calculate duration
+    local ended_at duration_str
+    ended_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    local start_epoch end_epoch
+    start_epoch=$(date -j -f "%Y-%m-%dT%H:%M:%SZ" "$started_at" +%s 2>/dev/null || date -d "$started_at" +%s 2>/dev/null || echo 0)
+    end_epoch=$(date +%s)
+    local duration_secs=$((end_epoch - start_epoch))
+    if [ "$duration_secs" -ge 60 ]; then
+      duration_str="$((duration_secs / 60)) min"
+    else
+      duration_str="${duration_secs}s"
+    fi
+
+    # Update state to waiting
+    jq -n \
+      --arg session_id "$session_id" \
+      --arg project_dir "$project_dir" \
+      --arg project_name "$project_name" \
+      --arg started_at "$started_at" \
+      --argjson resume_count "$resume_count" \
+      --arg last_summary "$result_truncated" \
+      --arg last_files_changed "$files_changed" \
+      --argjson last_exit_code "$exit_code" \
+      '{
+        session_id: $session_id,
+        project_dir: $project_dir,
+        project_name: $project_name,
+        status: "waiting_for_reply",
+        pid: null,
+        started_at: $started_at,
+        resume_count: $resume_count,
+        last_summary: $last_summary,
+        last_files_changed: $last_files_changed,
+        last_exit_code: $last_exit_code
+      }' | write_state
+
+    # Build notification
+    local status_emoji status_word
+    if [ "$exit_code" -eq 0 ]; then
+      status_emoji="✅"
+      status_word="Done"
+    else
+      status_emoji="❌"
+      status_word="Error (exit $exit_code)"
+    fi
+
+    local notification="${status_emoji} Claude Code — ${status_word}
+
+Project: ${project_name}
+Duration: ${duration_str}
+Session: ${session_id:0:8}"
+
+    if [ -n "$files_changed" ]; then
+      notification="${notification}
+
+${files_changed}"
+    fi
+
+    if [ -n "$result_truncated" ]; then
+      notification="${notification}
+
+> ${result_truncated}"
+    fi
+
+    notification="${notification}
+
+Reply with cc: to continue."
+
+    send_telegram "$notification"
+    log "Notification sent. Waiting for reply..."
+
+    # Poll for reply
+    while true; do
+      if [ -f "$REPLY_FILE" ]; then
+        current_prompt=$(cat "$REPLY_FILE")
+        rm -f "$REPLY_FILE"
+        log "Reply received: $current_prompt"
+        break
+      fi
+
+      # Check if stop was requested (state set to idle externally)
+      local current_status
+      current_status=$(read_state_field "status")
+      if [ "$current_status" = "idle" ]; then
+        log "Stop requested"
+        send_telegram "Claude Code session stopped."
+        exit 0
+      fi
+
+      sleep "$POLL_INTERVAL"
+    done
+
+    is_resume=true
+    resume_count=$((resume_count + 1))
+  done
+}
+
+cmd_status() {
+  require_sandbox
+
+  if [ ! -f "$STATE_FILE" ]; then
+    echo "No state file. Run: clawback init <chat_id>"
+    exit 1
+  fi
+
+  local status session_id project_name resume_count last_summary pid
+  status=$(read_state_field "status")
+  session_id=$(read_state_field "session_id")
+  project_name=$(read_state_field "project_name")
+  resume_count=$(read_state_field "resume_count")
+  last_summary=$(read_state_field "last_summary")
+  pid=$(read_state_field "pid")
+
+  echo "Status: $status"
+
+  if [ "$status" = "idle" ]; then
+    echo "No active session."
+    return
+  fi
+
+  [ -n "$project_name" ] && echo "Project: $project_name"
+  [ -n "$session_id" ] && echo "Session: ${session_id:0:8}"
+  [ -n "$resume_count" ] && echo "Resumes: $resume_count"
+
+  if [ "$status" = "running" ] && [ -n "$pid" ]; then
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "PID: $pid (alive)"
+    else
+      echo "PID: $pid (dead — stale state)"
+    fi
+  fi
+
+  [ -n "$last_summary" ] && echo "Last: $last_summary"
+}
+
+cmd_stop() {
+  require_sandbox
+
+  if [ ! -f "$STATE_FILE" ]; then
+    echo "No state file. Nothing to stop."
+    exit 0
+  fi
+
+  local status pid
+  status=$(read_state_field "status")
+  pid=$(read_state_field "pid")
+
+  if [ "$status" = "idle" ]; then
+    echo "No active session."
+    exit 0
+  fi
+
+  # Kill Claude Code if running
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    log "Killing Claude Code (PID $pid)"
+    kill "$pid" 2>/dev/null || true
+  fi
+
+  # Set state to idle — the running clawback process will detect this and exit
+  jq -n '{status: "idle"}' | write_state
+  rm -f "$REPLY_FILE"
+
+  log "Session stopped"
+}
+
+cmd_install() {
+  local skill_src="$SCRIPT_DIR"
+  local skill_dest="$OPENCLAW_SKILLS/clawback"
+
+  if [ ! -f "$skill_src/SKILL.md" ]; then
+    echo "SKILL.md not found at $skill_src"
+    echo "Ensure the clawback script is in the same directory as SKILL.md."
+    exit 1
+  fi
+
+  mkdir -p "$skill_dest/scripts"
+  cp "$skill_src/SKILL.md" "$skill_dest/SKILL.md"
+  cp "$skill_src/scripts/reply.sh" "$skill_dest/scripts/reply.sh"
+  chmod +x "$skill_dest/scripts/reply.sh"
+
+  clear_skills_snapshot
+
+  log "Installed OpenClaw skill to $skill_dest"
+  log "Restart OpenClaw gateway to pick up the new skill."
+}
+
+cmd_uninstall() {
+  local skill_dest="$OPENCLAW_SKILLS/clawback"
+
+  if [ ! -d "$skill_dest" ]; then
+    echo "Skill not installed at $skill_dest"
+    exit 0
+  fi
+
+  rm -rf "$skill_dest"
+  clear_skills_snapshot
+
+  log "Removed OpenClaw skill from $skill_dest"
+  log "Restart OpenClaw gateway to apply changes."
+}
+
+cmd_plugin_install() {
+  local plugin_src="$SCRIPT_DIR/claude-plugin"
+
+  if [ ! -f "$plugin_src/.claude-plugin/plugin.json" ]; then
+    echo "Plugin not found at $plugin_src"
+    echo "Ensure the claude-plugin directory exists alongside the clawback script."
+    exit 1
+  fi
+
+  local plugin_dest="$HOME/.claude/plugins/clawback"
+  mkdir -p "$plugin_dest"
+  cp -r "$plugin_src/.claude-plugin" "$plugin_dest/"
+  cp -r "$plugin_src/hooks" "$plugin_dest/"
+  chmod +x "$plugin_dest/hooks/on-stop.sh"
+
+  log "Installed Claude Code plugin to $plugin_dest"
+  log "Restart Claude Code to activate the plugin."
+}
+
+cmd_plugin_uninstall() {
+  local plugin_dest="$HOME/.claude/plugins/clawback"
+
+  if [ ! -d "$plugin_dest" ]; then
+    echo "Plugin not installed at $plugin_dest"
+    exit 0
+  fi
+
+  rm -rf "$plugin_dest"
+
+  log "Removed Claude Code plugin from $plugin_dest"
+  log "Restart Claude Code to apply changes."
+}
+
+# --- Main ---
+
+case "${1:-}" in
+  init)
+    shift
+    cmd_init "$@"
+    ;;
+  start)
+    shift
+    cmd_start "$@"
+    ;;
+  status)
+    cmd_status
+    ;;
+  stop)
+    cmd_stop
+    ;;
+  install)
+    cmd_install
+    ;;
+  uninstall)
+    cmd_uninstall
+    ;;
+  plugin-install)
+    cmd_plugin_install
+    ;;
+  plugin-uninstall)
+    cmd_plugin_uninstall
+    ;;
+  *)
+    echo "Usage: clawback <command>"
+    echo ""
+    echo "Commands:"
+    echo "  init <chat_id>      One-time setup (requires Telegram chat ID)"
+    echo "  start \"prompt\"      Start a headless Claude Code session with monitoring"
+    echo "  status              Show current session state"
+    echo "  stop                Kill running session"
+    echo ""
+    echo "OpenClaw skill (for cc: replies from Telegram):"
+    echo "  install             Install OpenClaw skill"
+    echo "  uninstall           Remove OpenClaw skill"
+    echo ""
+    echo "Claude Code plugin (auto-notify on session end):"
+    echo "  plugin-install      Install Claude Code Stop hook plugin"
+    echo "  plugin-uninstall    Remove Claude Code plugin"
+    exit 1
+    ;;
+esac
