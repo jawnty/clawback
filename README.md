@@ -1,8 +1,20 @@
 # Clawback 🦞
 
-Steer Claude Code sessions from your phone via Telegram and [OpenClaw](https://openclaw.dev).
+> **Early experiment.** This is a personal project built for a very specific setup. It may not work for you, it may break, and it will definitely have rough edges. Use at your own risk.
 
-Start a long-running Claude Code task on your laptop, get notified on Telegram when it finishes, and reply with follow-up instructions — all without touching your terminal.
+Clawback is a bridge between [Claude Code](https://claude.ai/code) running locally on your laptop and [OpenClaw](https://openclaw.dev) (aka ClawdBot) on Telegram. It lets you kick off long-running Claude Code tasks, get notified on Telegram when they finish, and reply with follow-up instructions from your phone.
+
+## What This Is (and Isn't)
+
+This is a hack I built to solve my own problem: I want to start Claude Code on my laptop, walk away, and steer it from my phone. It's a bash script, an OpenClaw skill, and some filesystem polling held together with duct tape.
+
+It is **not** a polished tool. It assumes:
+- You're running OpenClaw with a Telegram bot
+- You have Claude Code CLI installed
+- You're comfortable with bash scripts and config files
+- You only need one session at a time
+
+If that sounds like you, read on.
 
 ## How It Works
 
@@ -130,6 +142,14 @@ Useful for getting notified even during interactive Claude Code sessions.
 
 Runtime files are stored in `<sandbox>/.clawback/` and are gitignored.
 
+## Limitations
+
+- One session at a time (single global state file)
+- Requires OpenClaw with Telegram — no standalone mode
+- macOS and Linux only (uses `date -j` with macOS fallback)
+- The OpenClaw agent sometimes ignores skill instructions and tries to handle `cc:` messages itself — the SKILL.md uses forceful language to mitigate this, but it's not 100%
+- No encryption on the shared filesystem — state and replies are plaintext
+
 ## Architecture
 
 Clawback bridges two environments through a shared filesystem:
@@ -147,7 +167,7 @@ Host: ~/.openclaw/sandboxes/*/.clawback/   ←→   Container: /workspace/.clawb
 
 **Agent says "can't access clawback files"** — The `.clawback/` directory must be inside the sandbox workspace (`/workspace/.clawback/` in the container). `clawback init` handles this automatically.
 
-**Skill not picked up** — Run `clawback install` (clears the skill cache) and restart your OpenClaw gateway.
+**Skill not picked up** — Run `clawback install` (clears the skill cache) and restart your OpenClaw gateway. You may also need to reset the agent's DM session if it has stale context.
 
 **Plugin not firing** — Run `clawback plugin-install` and restart Claude Code.
 
